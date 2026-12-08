@@ -7,6 +7,12 @@
 - POST /api/v1/verify                  按盘槽做一次完整核对（采集前后指纹 + 阻塞项）
 - POST /api/v1/recheck                 凭上次结果复核：永远重新取数并与上次基线对照
 - GET  /api/v1/last                    已保存的上次结果索引（?slot= 取某盘槽完整记录）
+
+恢复选源（整批申请、整盘互斥、登记/归还）：
+- POST /api/v1/recovery/apply          提交一批归档副本挂载点，整批选源并登记批次
+- POST /api/v1/recovery/release        凭批次号归还（重复归还幂等）
+- GET  /api/v1/recovery/batches         查看全部恢复批次（含重启后仍避让的在用批次）
+- GET  /api/v1/recovery/batches/{bid}   查看单个批次详情
 """
 from __future__ import annotations
 
@@ -20,16 +26,26 @@ from fastapi.exceptions import RequestValidationError
 from . import __version__
 from .collector import build_review, collect_verification
 from .config import Settings
-from .errors import DiskGuardError
+from .errors import DiskGuardError, RecoveryBatchNotFoundError, RecoveryNoSolutionError
 from .fingerprint import now_iso
 from .models import (
     HealthResponse,
     RecheckRequest,
+    RecoveryApplyRequest,
+    RecoveryApplyResponse,
+    RecoveryArchiveDetail,
+    RecoveryBatchSummary,
+    RecoveryReleaseRequest,
+    RecoveryReleaseResponse,
+    RecoverySelection,
+    ReplicaDetail,
     SlotsResponse,
     VerifyRequest,
     VerifyResponse,
 )
 from .mountinfo import parse_mountinfo
+from .recovery import RecoveryBatchStore
+from .selector import build_response_payload, resolve_claims, solve
 from .state import ResultStore
 from .sysfs import SystemView
 
@@ -37,20 +53,24 @@ from .sysfs import SystemView
 def create_app(
     settings: Settings | None = None,
     store: ResultStore | None = None,
+    recovery_store: RecoveryBatchStore | None = None,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
     store = store or ResultStore(settings.state_dir)
+    recovery_store = recovery_store or RecoveryBatchStore(settings.state_dir)
 
     app = FastAPI(
         title="disk-guard 退盘占用核对 API",
         description=(
             "按 /dev/disk/by-path 盘槽选盘，从 sysfs 追查整盘/分区/多层 holders，"
             "并从指定进程的 mountinfo 关联每层挂载点；未挂载的设备映射同样计为阻塞。"
+            "另提供恢复选源：整批归档副本按整盘互斥选源、登记批次、读完归还。"
         ),
         version=__version__,
     )
     app.state.settings = settings
     app.state.store = store
+    app.state.recovery_store = recovery_store
     app.state.view = SystemView(
         sysfs_root=settings.sysfs_root,
         proc_root=settings.proc_root,
@@ -122,6 +142,10 @@ def create_app(
                 "POST /api/v1/verify",
                 "POST /api/v1/recheck",
                 "GET /api/v1/last",
+                "POST /api/v1/recovery/apply",
+                "POST /api/v1/recovery/release",
+                "GET /api/v1/recovery/batches",
+                "GET /api/v1/recovery/batches/{batch_id}",
             ],
             "docs": "/docs",
         }
@@ -212,6 +236,193 @@ def create_app(
                 raise NoLastResultError(f"盘槽 {slot!r} 没有已保存的上次核对结果")
             return record
         return {"records": store.index(), "state_writable": store.writable}
+
+    # ============================================================ 恢复选源
+    def _selection_views(chosen: list[dict[str, Any]]) -> list[RecoverySelection]:
+        return [
+            RecoverySelection(
+                archive_id=item["archive_id"],
+                replica_index=item["replica_index"],
+                mountpoint=item["mountpoint"],
+                matched_block=item.get("matched_block"),
+                disks=item.get("disks", []),
+                chain=item.get("chain", []),
+            )
+            for item in chosen
+        ]
+
+    def _batch_selection_dicts(record: dict[str, Any]) -> list[dict[str, Any]]:
+        return [
+            {
+                "archive_id": item["archive_id"],
+                "replica_index": item["replica_index"],
+                "mountpoint": item["mountpoint"],
+                "matched_block": item.get("matched_block"),
+                "disks": item.get("disks", []),
+                "chain": item.get("chain", []),
+            }
+            for item in record.get("selections", [])
+        ]
+
+    @app.post("/api/v1/recovery/apply", response_model=RecoveryApplyResponse, tags=["recovery"])
+    def recovery_apply(payload: RecoveryApplyRequest, request: Request) -> RecoveryApplyResponse:
+        view: SystemView = request.app.state.view
+        batch_store: RecoveryBatchStore = request.app.state.recovery_store
+
+        request_payload = payload.model_dump(mode="json")
+        archives_in = request_payload["archives"]
+
+        # 全临界区：解析快照 -> 求解 -> 一次登记，串行化保证并发申请不共盘
+        with batch_store.lock:
+            occupied = batch_store.occupied_disks()
+            claims = resolve_claims(view, archives_in, payload.pid)
+            result = solve(claims, occupied)
+            detail = build_response_payload(result)
+
+            if not result.feasible or not result.chosen:
+                # 整批退回：不登记、不产生任何占用
+                raise RecoveryNoSolutionError(
+                    result.reason_zh or "整批无可行选源",
+                    details={
+                        "archives": detail["archives"],
+                        "conflicts": detail["conflicts"],
+                        "occupied_disks": detail["occupied_disks"],
+                    },
+                )
+            chosen_payload = [
+                {
+                    "archive_id": opt.archive_id,
+                    "replica_index": opt.replica_index,
+                    "mountpoint": opt.mountpoint,
+                    "matched_block": opt.resolution.matched_block,
+                    "disks": sorted(opt.disks),
+                    "chain": list(opt.resolution.chain or []),
+                }
+                for opt in result.chosen
+            ]
+            archives_snapshot = [
+                {
+                    "archive_id": claim.archive_id,
+                    "mountpoints": [opt.mountpoint for opt in claim.replicas],
+                }
+                for claim in claims
+            ]
+            record = batch_store.register_locked(
+                archives=archives_snapshot,
+                selections=chosen_payload,
+                disks=result.chosen_disks(),
+                request_summary={"pid": payload.pid, "archives": archives_snapshot},
+            )
+
+        archive_views = [
+            RecoveryArchiveDetail(
+                archive_id=item["archive_id"],
+                selectable_replica_count=item["selectable_replica_count"],
+                replicas=[ReplicaDetail(**rep) for rep in item["replicas"]],
+            )
+            for item in detail["archives"]
+        ]
+        message = (
+            f"整批 {len(chosen_payload)} 份归档已选齐并登记为批次 {record['batch_id']}，"
+            f"占用整盘 {', '.join(record['disks'])}；代理可按 selections 中的挂载点开读，"
+            "读完或放弃后请凭批次号调用 POST /api/v1/recovery/release 归还。"
+        )
+        return RecoveryApplyResponse(
+            decided_at=now_iso(),
+            target_pid=payload.pid,
+            feasible=True,
+            batch_id=record["batch_id"],
+            status="active",
+            registered_at=record["registered_at"],
+            selections=_selection_views(chosen_payload),
+            disks=record["disks"],
+            archives=archive_views,
+            conflicts=detail["conflicts"],
+            occupied_disks=detail["occupied_disks"],
+            message_zh=message,
+        )
+
+    @app.post("/api/v1/recovery/release", response_model=RecoveryReleaseResponse, tags=["recovery"])
+    def recovery_release(payload: RecoveryReleaseRequest, request: Request) -> RecoveryReleaseResponse:
+        batch_store: RecoveryBatchStore = request.app.state.recovery_store
+        before = batch_store.get(payload.batch_id)
+        if before is None:
+            raise RecoveryBatchNotFoundError(
+                f"批次号 {payload.batch_id!r} 不存在",
+                details={"batch_id": payload.batch_id},
+            )
+        was_active = before.get("status") == "active"
+        record = batch_store.release(payload.batch_id)
+        if was_active:
+            message = (
+                f"批次 {record['batch_id']} 已归还，释放整盘 {', '.join(record.get('disks', []))}；"
+                "这些盘可被后续恢复申请重新选用。"
+            )
+        else:
+            message = (
+                f"批次 {record['batch_id']} 此前已归还，本次为重复归还（幂等），"
+                "不影响其他批次。"
+            )
+        return RecoveryReleaseResponse(
+            batch_id=record["batch_id"],
+            status=record["status"],
+            registered_at=record.get("registered_at"),
+            released_at=record.get("released_at"),
+            release_count=record.get("release_count", 1),
+            idempotent=not was_active,
+            disks=record.get("disks", []),
+            selections=_selection_views(_batch_selection_dicts(record)),
+            message_zh=message,
+        )
+
+    @app.get("/api/v1/recovery/batches", tags=["recovery"])
+    def recovery_batches(request: Request) -> dict[str, Any]:
+        batch_store: RecoveryBatchStore = request.app.state.recovery_store
+        records = batch_store.list_batches()
+        summaries = [
+            RecoveryBatchSummary(
+                batch_id=rec["batch_id"],
+                status=rec.get("status", "active"),
+                registered_at=rec.get("registered_at"),
+                released_at=rec.get("released_at"),
+                release_count=rec.get("release_count", 0),
+                disks=rec.get("disks", []),
+                archive_ids=[a.get("archive_id") for a in rec.get("archives", [])],
+            )
+            for rec in records
+        ]
+        active = [s for s in summaries if s.status == "active"]
+        occupied: dict[str, str] = {}
+        for rec in records:
+            if rec.get("status") != "active":
+                continue
+            for disk in rec.get("disks", []):
+                occupied.setdefault(disk, rec["batch_id"])
+        return {
+            "service": "disk-guard",
+            "version": __version__,
+            "state_writable": batch_store.writable,
+            "total": len(summaries),
+            "active_count": len(active),
+            "occupied_disks": [
+                {"disk": disk, "batch_id": batch_id}
+                for disk, batch_id in sorted(occupied.items())
+            ],
+            "batches": [s.model_dump(mode="json") for s in summaries],
+        }
+
+    @app.get("/api/v1/recovery/batches/{batch_id}", tags=["recovery"])
+    def recovery_batch_detail(batch_id: str, request: Request) -> dict[str, Any]:
+        batch_store: RecoveryBatchStore = request.app.state.recovery_store
+        record = batch_store.get(batch_id)
+        if record is None:
+            raise RecoveryBatchNotFoundError(
+                f"批次号 {batch_id!r} 不存在", details={"batch_id": batch_id}
+            )
+        record["selections"] = _batch_selection_dicts(record)
+        record["service"] = "disk-guard"
+        record["version"] = __version__
+        return record
 
     return app
 

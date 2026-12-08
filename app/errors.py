@@ -39,3 +39,22 @@ class ProcessMountInfoUnavailable(DiskGuardError):
 class NoLastResultError(DiskGuardError):
     code = "no_last_result"
     status_code = 409
+
+
+class RecoveryNoSolutionError(DiskGuardError):
+    """整批恢复选源无解：所有可选组合都与在用批次或批内其他归档共盘。"""
+
+    code = "no_feasible_selection"
+    status_code = 409
+
+
+class RecoveryBatchNotFoundError(DiskGuardError):
+    code = "batch_not_found"
+    status_code = 404
+
+
+class RecoveryStateUnavailableError(DiskGuardError):
+    """状态目录不可写，无法登记/归还批次（只读视图仍可查询）。"""
+
+    code = "recovery_state_unavailable"
+    status_code = 503

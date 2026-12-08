@@ -1,4 +1,4 @@
-# disk-guard —— 备份机退盘前占用核对 API
+# disk-guard —— 备份机退盘前占用核对 + 恢复选源 API
 
 值班员在备份机退盘前，需要找出**还占用该盘的挂载与设备映射**。本项目用 FastAPI
 提供只读核对接口：
@@ -13,10 +13,14 @@
 - `POST /api/v1/recheck` 凭上次结果复核时**始终重新取数**并与基线对照；若盘已更换
   （解析到的块设备/diskseq/链接目标变化），返回 `review.disk_replaced=true` 并提示
   **重新选盘**；
-- 提供 Docker Compose 编排，以及自带**多层映射 + 换盘交错**的可调用样例
-  （合成 sysfs/proc 夹具 + 真实 HTTP 调用 + 35 条断言）。
+- **恢复选源 API**：代理把最多 4 份归档、每份最多 3 处可读副本的挂载点整批提交，
+  服务用 mountinfo + sysfs 追到每个卷依赖的**全部整盘**，按整盘互斥为每份归档各选
+  一处，全批选齐才登记批次、回传来源与批次号；读完/放弃凭批次号归还，服务重启后
+  未归还批次仍被避让；
+- 提供 Docker Compose 编排，以及自带**多层映射 + 换盘交错**与**恢复选源（改选/冲突/
+  归还/重启/并发）**的可调用样例（合成 sysfs/proc 夹具 + 真实 HTTP 调用 + 66 条断言）。
 
-> 本服务只做核对与报告，不执行 `umount`、`dmsetup remove`、`losetup -d` 等变更操作。
+> 本服务只做核对、报告与选源登记，不执行 `umount`、`dmsetup remove`、`losetup -d` 等变更操作。
 
 ---
 
@@ -32,9 +36,17 @@
 | 未挂载设备映射也算阻塞 | 凡 `kind ∈ {device_mapper, md_raid, loop}` 的活动 sysfs 层一律为阻塞项，原因码 `active_mapping_unmounted`；被上层 holder 持有的下层分区/盘以 `claimed_by_holder` 列出 |
 | 采集前后三类身份变化 → 待重查 | `app/fingerprint.py: capture_fingerprint/compare_fingerprints`；`collect_verification` 在追查前后各采一次，响应 `conclusion=stable|needs_recheck` + `drift.fields/reasons_zh` |
 | 凭上次结果复核须重新取数；盘换了提示重新选盘 | `app/state.py` 原子持久化每槽最近结果；`POST /api/v1/recheck` 永远调用 `collect_verification` 重新采集，再由 `build_review` 对照基线，盘更换时 `disk_replaced=true`、`prompt_zh` 要求重新选盘 |
-| Docker Compose 启动 | `Dockerfile` + `docker-compose.yml`（主服务挂载宿主 `/sys`、`/dev/disk`、`/proc`；`demo` profile 跑样例） |
+| Docker Compose 启动 | `Dockerfile` + `docker-compose.yml`（主服务挂载宿主 `/sys`、`/dev/disk`、`/proc`；`demo` profile 跑核对样例，`recovery-demo` 跑恢复选源样例） |
 | 多层映射 + 换盘交错可调用样例 | `examples/fixture_builder.py`（场景 A/B 合成树）、`examples/run_demo.py`（拉起真实 uvicorn 子进程并走 HTTP 全流程）、`examples/call_api.sh`（curl 示例） |
-| 自测与交付说明 | `tests/`（24 个测试）、本 README“实测结果”与“未完成项” |
+| 恢复选源：≤4 归档 × ≤3 副本挂载点 | `app/models.py: RecoveryApplyRequest`（Pydantic 校验数量、绝对路径、批内归档唯一）；`POST /api/v1/recovery/apply` |
+| mountinfo+sysfs 追全部整盘，查不全不可选 | `app/sysfs.py: resolve_mountpoint/block_name_by_dev_id/trace_all_whole_disks/partition_parent_disk`；挂载点→major:minor→块设备→沿 `slaves/` 展开整树，跨盘 md/LVM 一个挂载点可对应多块整盘；缺挂载点/缺 sysfs 设备/断链均 `complete=false` |
+| 每归档各选一处、批内及与在用批次不共盘 | `app/selector.py: solve`（回溯 DFS，先选最受限归档；副本按整盘数/挂载点排序保证确定性）；约束为整盘集合两两不相交且不碰在用批次占用盘 |
+| 全批选齐才登记，无解整批退回 | `app/recovery.py: RecoveryBatchStore.register_locked`（仅在求解成功后原子写）；无解抛 `no_feasible_selection`(409)，不产生任何占用 |
+| 并发申请不能抢到同一块盘 | 进程内可重入锁 `RecoveryBatchStore.lock` 串行化“解析→求解→登记”；`tests/test_recovery_api.py` 8 并发与样例 10 并发均恰有 1 个成功 |
+| 凭批次号归还、重复归还幂等、不影响他批 | `POST /api/v1/recovery/release`；`release_count` 累计，已归还再归还返回 `idempotent=true`，其他批次状态不变 |
+| 重启仍避让未归还批次 | 批次原子持久化到 `$STATE_DIR/recovery_batches.json`；应用启动即加载，`active` 批次占用盘继续进入互斥集合 |
+| 恢复期间挂载/设备关系固定 | 选源只在申请瞬间读取一次 mountinfo/sysfs 快照并随批次落盘；批次存活期不重新解析，改选/重申请才重新取数 |
+| 自测与交付说明 | `tests/`（48 个测试）、本 README“实测结果”与“未完成项” |
 
 ### 阻塞判定规则
 
@@ -92,23 +104,27 @@ POST /api/v1/recheck
 ```
 /workspace
 ├── app/                     # FastAPI 服务
-│   ├── main.py              # 路由、异常处理、应用工厂
+│   ├── main.py              # 路由、异常处理、应用工厂（含恢复选源 4 个路由）
 │   ├── config.py            # 环境变量配置
-│   ├── models.py            # Pydantic v2 模型
-│   ├── sysfs.py             # sysfs/proc/by-path 只读访问层
+│   ├── models.py            # Pydantic v2 模型（核对 + 恢复选源）
+│   ├── sysfs.py             # sysfs/proc/by-path 只读访问层 + 挂载点→整盘追溯
 │   ├── topology.py          # 整盘/分区/多层 holders 追溯
 │   ├── mountinfo.py         # mountinfo / swaps 解析
 │   ├── fingerprint.py       # 前后指纹与漂移判定
 │   ├── collector.py         # 编排、阻塞项构建、跨结果复核对照
-│   ├── state.py             # 上次结果持久化
+│   ├── selector.py          # 恢复选源：副本解析结果与整盘互斥回溯求解
+│   ├── recovery.py          # 恢复批次：互斥锁、原子持久化、登记/归还
+│   ├── state.py             # 上次核对结果持久化
 │   └── errors.py            # 业务异常 → HTTP 状态
 ├── examples/
-│   ├── fixture_builder.py   # 合成多层映射(A)/换盘(B)夹具（标准库）
-│   ├── run_demo.py          # 端到端可调用样例（真实 HTTP + 35 断言）
-│   └── call_api.sh          # 对运行中服务的 curl 调用示例
-├── tests/                   # pytest（24 个，含真实 /sys+/proc 冒烟）
+│   ├── fixture_builder.py           # 合成多层映射(A)/换盘(B)夹具（标准库）
+│   ├── run_demo.py                  # 核对端到端样例（真实 HTTP + 35 断言）
+│   ├── recovery_fixture_builder.py  # 恢复选源 6 盘合成拓扑（含跨盘 LVM/断链副本）
+│   ├── run_recovery_demo.py         # 恢复选源端到端样例（真实 HTTP + 31 断言）
+│   └── call_api.sh                  # 对运行中服务的 curl 调用示例
+├── tests/                   # pytest（48 个，含真实 /sys+/proc 冒烟与并发互斥）
 ├── Dockerfile
-├── docker-compose.yml        # disk-guard 主服务 + demo profile
+├── docker-compose.yml        # disk-guard 主服务 + demo/recovery-demo profile
 ├── requirements.txt / requirements-dev.txt
 ├── pytest.ini / Makefile / .dockerignore / .gitignore
 └── README.md
@@ -161,6 +177,35 @@ python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
 python examples/run_demo.py          # 默认端口 8099，夹具在 /tmp/disk-guard-demo
 ```
+
+### 4.2.1 运行“恢复选源”样例（改选/冲突/归还/重启/并发，无需特权设备）
+
+```bash
+# 方式一：Compose 的 demo profile
+docker compose --profile demo run --rm recovery-demo
+
+# 方式二：本机 Python（依赖已装时）
+python examples/run_recovery_demo.py   # 默认端口 8101，夹具在 /tmp/disk-guard-recovery-demo
+# 或：make recovery-demo
+```
+
+样例在 6 块整盘（sda..sdf）的合成拓扑上跑 8 个阶段、31 条断言：
+
+1. 4 份归档整批申请选齐，回传各归档来源与批次号；验证跨盘 LVM 副本
+   （`/restore/arc2/copy-b`）一次占用 sdc+sdd 两块整盘；
+2. 与在用批次共盘的组合整批退回（`409`，`conflicts` 指出占用盘与阻塞批次），
+   改选不共盘的跨盘副本后申请成功；
+3. 归档全部副本盘都被占用时的退回明细；
+4. 凭批次号归还、重复归还幂等且不影响其他批次、未知批次号 `404`；
+5. 全部归还后用同一组合重新申请成功（新批次号）；
+6. **停掉并重启 API**，未归还批次从 `recovery_batches.json` 恢复，新申请仍被避让；
+7. mountinfo 中不存在的挂载点标记 `selectable=false`（查不全不可选）；
+8. 10 个并发申请争抢同一块盘，**恰有 1 个登记、9 个共盘退回**。
+
+JSON 产物保存在 `$DEMO_ROOT`（默认 `/tmp/disk-guard-recovery-demo/`）：
+`apply_batch1.json`、`apply_conflict_rejected.json`、`apply_batch2.json`、
+`release_batch1.json`、`batches_after_restart.json`、`apply_unresolvable.json`、
+`concurrent_applies.json`、`server.log`。
 
 样例剧本（输出为中文逐阶段断言，结尾 `样例断言：35/35 通过`）：
 
@@ -264,6 +309,86 @@ make run                         # 本地以默认 /sys /proc /dev/disk 启动
 
 ---
 
+## 5.5 恢复选源 API
+
+多份备份一起恢复时，分布在**不同卷上的副本也可能依赖同一块物理盘**（跨盘
+LVM/md、同一整盘的不同分区等）。恢复选源 API 让代理把候选副本整批提交，服务
+统一做整盘级互斥与批次登记。
+
+### 选源规则
+
+1. **整批提交**：一次申请包含 1..4 份归档（`archive_id` 批内唯一），每份附
+   1..3 个**可读副本的挂载点**（必须是绝对路径，份内不重复）。
+2. **挂载点 → 全部整盘**（`app/sysfs.py`）：
+   - 在目标进程 `mountinfo` 中按挂载点精确匹配（支持 `\040` 八进制转义还原），
+     取挂载超块的 `major:minor`；
+   - 在 `sysfs/class/block` 反查块设备名，再沿每层 `slaves/` 自顶向下展开整棵
+     下层树，经分区（`partition` 属性/父目录）收束到整盘；
+   - 一个挂载点可能对应**多块整盘**（如跨盘 LVM/md），这些盘全部计入占用；
+   - 挂载点不在 mountinfo、设备号在 sysfs 找不到、slaves 链断裂或分区找不到父盘
+     → 该副本 `selectable=false` 并带原因码，**查不全的副本不可选**。
+3. **整盘互斥求解**（`app/selector.py`，回溯 DFS）：每份归档各选一个可选副本，
+   要求所有选中卷依赖的整盘两两不相交，并且不与任何**在用批次**的占用盘相交。
+   求解次序确定（最受限归档优先、副本按整盘数与挂载点排序），相同输入结果稳定。
+4. **全批选齐才一次登记**：成功才生成批次号 `rb-<16hex>` 并原子写入
+   `recovery_batches.json`；无解则整批退回 `409 no_feasible_selection`，回包逐归档
+   给出不可选/共盘原因与 `conflicts`（占用盘 → 阻塞批次号），**不留下任何占用**。
+5. **并发安全**：申请临界区由进程内可重入锁保护，并发申请不可能抢到同一块盘。
+6. **归还**：代理读完或放弃后凭批次号调用 release；重复归还幂等
+   （`idempotent=true`、`release_count` 累计），不影响其他批次。
+7. **重启持久化**：服务启动即加载批次文件，未归还（`status=active`）批次的占用盘
+   继续参与互斥；已归还批次保留为历史记录可查询。
+8. **关系固定假设**：选源只在申请瞬间取一次快照并随批次保存；批次存活期不重新
+   解析。代理需要改选时重新提交申请即可（重新取数）。
+
+### `POST /api/v1/recovery/apply`
+
+请求体：
+
+```json
+{
+  "pid": 5510,
+  "archives": [
+    {"archive_id": "arc1", "mountpoints": ["/restore/arc1/copy-a", "/restore/arc1/copy-b"]},
+    {"archive_id": "arc2", "mountpoints": ["/restore/arc2/copy-a", "/restore/arc2/copy-b"]}
+  ]
+}
+```
+
+成功 `200`（关键字段）：
+
+- `batch_id`：批次号，代理开读与归还都凭它；`status=active`、`registered_at`；
+- `selections[]`：每份归档选中的来源——`archive_id`、`replica_index`、`mountpoint`、
+  `matched_block`（挂载所在块设备）、`disks`（该来源依赖的全部整盘）、`chain`
+  （从挂载层到整盘的完整设备链）；
+- `disks`：整批占用的整盘并集；
+- `archives[].replicas[]`：**每个**候选副本的解析细节（含 `selectable`、
+  `whole_disks`、`chain`，不可选时含 `reason/reason_zh`）；
+- `occupied_disks[]`：当前在用批次占用盘清单；`message_zh` 中文结论。
+
+失败：`409 no_feasible_selection`（整批无解，`error.details` 结构同上，含
+`conflicts` 与每个副本的不可选原因）；`422 validation_error`（超过 4 份/3 副本、
+相对路径、归档 ID 重复等）；`503 recovery_state_unavailable`（状态目录不可写）。
+
+### `POST /api/v1/recovery/release`
+
+```json
+{"batch_id": "rb-896768ad80f24b96"}
+```
+
+返回批次状态、释放的 `disks`、`selections`、`release_count` 与 `idempotent`；
+未知批次号 `404 batch_not_found`。
+
+### `GET /api/v1/recovery/batches[/{batch_id}]`
+
+列出全部批次（`active`/`released`、登记/归还时间、占用盘、归档 ID）与当前
+`occupied_disks`；带批次号返回含完整 `selections` 的详情。
+
+curl 示例见 `examples/call_api.sh`（`recovery-apply` / `recovery-release` /
+`recovery-batches` 子命令）。
+
+---
+
 ## 6. 关键语义说明
 
 - **为什么用 `major:minor` 关联挂载**：mountinfo 第 3 字段是挂载超块的内核设备号，
@@ -288,20 +413,36 @@ make run                         # 本地以默认 /sys /proc /dev/disk 启动
 
 开发环境为一个无 Docker CLI/daemon、非 root（uid 1000，`CapEff=0`）、
 无 `/dev/loop-control` 与 `/dev/mapper/control` 的 Linux 容器（内核 7.0.0）；
-宿主 `/sys`、`/proc` 只读可见。因系统 Python 3.11 无 pip/ensurepip 且受 PEP 668
-限制，在 `/tmp/dgvenv` 建虚拟环境并安装 fastapi 0.165.2 / pydantic 2.14.4 /
-uvicorn / httpx / pytest 9.2.0 / pyyaml 后执行：
+宿主 `/sys`、`/proc` 只读可见。系统 Python 3.11 无 pip/ensurepip 且受 PEP 668
+限制，本次用 `get-pip.py --target` 把 pip 引导到 `/tmp/dgtools/piphome`，再把
+fastapi 0.165.2 / pydantic 2.14.4 / uvicorn / httpx / pytest 等依赖安装到
+`/tmp/dgvenv/libs`（项目代码零侵入，未写入工作区），通过 `PYTHONPATH` 引入后执行：
 
-1. **单元/集成测试**：`PYTHONPATH=/workspace /tmp/dgvenv/bin/python -m pytest tests/ -q`
-   → **24 passed**。覆盖 mountinfo/swaps 解析（含 `\040` 转义、可选字段、坏行）、
-   多层拓扑关系与分类、A 场景阻塞项/挂载/swap 关联、错误码、API 全流程、
-   换盘交错 recheck、三类漂移（diskseq/槽位/ns）的确定性注入，以及
-   **真实 `/sys/class/block/sda` + `/proc/1/mountinfo` 只读冒烟**。
-2. **端到端样例**：`python examples/run_demo.py`（脚本自行拉起 uvicorn 子进程，
-   经真实 HTTP 调用）→ **样例断言：35/35 通过**，退出码 0；覆盖上述 A→复核→
-   换盘 B→recheck 报 `disk_replaced=true` 与“重新选盘”→新基线 verify→再复核
-   一致→diskseq 漂移待重查全链路。
-3. **真实宿主数据 HTTP 冒烟**：以 `SYSFS_ROOT=/sys PROC_ROOT=/proc`、
+1. **单元/集成测试**：`python -m pytest tests/ -q`
+   → **48 passed**。在原有 24 个（mountinfo/swaps 解析、多层拓扑、阻塞项、
+   换盘 recheck、漂移注入、真实 `/sys`+`/proc` 冒烟）之外，新增 24 个恢复选源测试：
+   - `test_recovery_selector.py`（12）：挂载点→整盘追溯、跨盘 LVM 多整盘、
+     共享整盘分区、查不全标记、设备号反查、无占用整批求解、占用后自动改选、
+     全占用无解与冲突明细、批内共盘无解、不可选副本、限制常量；
+   - `test_recovery_api.py`（8）：登记回包结构、整批冲突退回不留占用、改选成功、
+     归还幂等与批次隔离、归还后重申请、**重启后持久化避让**、**8 并发恰 1 成功**、
+     请求校验上限；
+   - `test_recovery_edge.py`（4）：设备号在 sysfs 缺失、slaves 断链、`\040` 转义
+     挂载点匹配、状态目录不可写返回 503 且只读视图仍可查询。
+2. **端到端样例（真实 HTTP 子进程）**：
+   - `examples/run_demo.py` → **样例断言：35/35 通过**（多层映射→复核→换盘→
+     重新选盘→漂移全链路）；
+   - `examples/run_recovery_demo.py` → **样例断言：31/31 通过**，8 个阶段覆盖
+     整批选齐（含跨盘双整盘）、共盘整批退回与 `conflicts`、改选、全占用退回、
+     归还/重复归还幂等/未知批次 404、归还后重申请、**重启 API 后未归还批次仍
+     避让**、查不全副本不可选、**10 并发申请恰 1 个登记 9 个退回**。
+3. **真实 uvicorn HTTP 冒烟（恢复接口）**：以 6 盘合成夹具启动 uvicorn 实测
+   `apply`（200，回传批次号与整盘清单）→ 同参数二次 `apply`（409
+   `no_feasible_selection`，`details` 含 `archives/conflicts/occupied_disks`）→
+   `GET batches`（`active_count=1`、占用盘映射正确）→ `release`（200，
+   `idempotent=false`）→ OpenAPI 含全部 4 个恢复路径 → 空归档列表 422；
+   落盘的 `recovery_batches.json` 结构经人工核对完整。
+4. **真实宿主数据 HTTP 冒烟（核对接口，回归）**：以 `SYSFS_ROOT=/sys PROC_ROOT=/proc`、
    `DEV_DISK_ROOT=/tmp/dg-real/dev/disk`（内放 `smoke-pci-ata-1 -> ../../sda`）
    启动 uvicorn，`POST /api/v1/verify {"slot":"smoke-pci-ata-1","pid":1}` 实测：
    - 解析到真实 `sda`（`8:0`，diskseq=10），命名空间 `mnt:[4026532593]`，前后指纹无漂移；
@@ -310,13 +451,11 @@ uvicorn / httpx / pytest 9.2.0 / pyyaml 后执行：
      `/home/node/.claude`（均为 `/dev/sda1` 上的 bind mount）；
    - 回包 `verdict=blocked`，阻塞项 `sda1 [mounted]`；`/proc/swaps` 的
      `nvme0n1p4` 因不在 sda 链路而正确地未计入。
-   - 同服务 `POST /api/v1/recheck` 返回 `disk_replaced=false`、提示与基线一致；
-     `examples/call_api.sh` 调用正常（`bash -n` 语法检查通过）。
-4. **工程校验**：`python -m compileall app examples tests` 通过；
+5. **工程校验**：`python -m compileall app examples tests` 通过；
    `docker-compose.yml` 经 PyYAML 解析，含 `disk-guard`（4 个挂载、8080、
-   `user: "0:0"`）与 `demo`（profile `demo`）两个服务及 `dg-state` 卷；
-   默认根路径启动 `uvicorn app.main:app` 时 `/healthz`、`/api/v1/slots`
-   （by-path 不存在时 `available=false,count=0`）、`/docs`、OpenAPI 均正常。
+   `user: "0:0"`）、`demo` 与 `recovery-demo`（均属 profile `demo`）三个服务及
+   `dg-state` 卷；`examples/call_api.sh` 通过 `bash -n` 语法检查；默认根路径启动
+   `uvicorn app.main:app` 时 `/healthz`、`/api/v1/slots`、`/docs`、OpenAPI 均正常。
 
 ---
 
@@ -338,13 +477,25 @@ uvicorn / httpx / pytest 9.2.0 / pyyaml 后执行：
    `<pid>/mountinfo`；但 sysfs 的 holders/映射是全局的，因此这些映射仍会作为
    “未挂载映射”阻塞项列出。若目标 PID 选错（例如选了 API 容器自己的 PID 1），
    会只看到容器视图——Compose 已把宿主 `/proc` 挂到 `/host/proc`，应传**宿主
-   进程 PID**（或用 `pid: host` 模式）。
+   进程 PID**（或用 `pid: host` 模式）。恢复选源同样依赖该 mountinfo：代理提交
+   的挂载点必须在所选 PID 的命名空间里可见，否则按“查不全不可选”处理。
 4. **`/dev/<name>` 等节点路径是规范路径字符串**：主服务只挂了 `/dev/disk`，
    容器内未必有 `/dev/sdb`、`/dev/mapper/*` 节点；匹配与追溯不依赖这些节点存在
    （靠 sysfs `dev` 号与 by-path 链接名），回包中的节点路径供值班员在宿主侧对照。
 5. **未加认证/鉴权与 TLS**：定位为内网值班工具，当前 CORS 全开、无登录；
    生产暴露时应置于内网/反向代理之后并加访问控制。
-6. **不执行处置动作**：按需求只做核对与提示；卸载/拆映射仍由值班员按回包路径
-   （建议顺序：先 umount 最上层挂载，再自上而下 `dmsetup remove`/关闭 crypt/
-   停 md/ detach loop）在授权流程中执行。
-7. 本次未创建 git 提交（任务未要求）；所有交付文件位于 `/workspace` 工作树。
+6. **不执行处置动作**：按需求只做核对、提示与选源登记；卸载/拆映射仍由值班员
+   按回包路径（建议顺序：先 umount 最上层挂载，再自上而下 `dmsetup remove`/
+   关闭 crypt/停 md/detach loop）在授权流程中执行。
+7. **恢复选源的并发边界**：互斥锁是**单进程内**锁，可保证同一服务实例上的并发
+   申请不共盘；多副本水平部署时需要改用共享存储/数据库上的事务或分布式锁，
+   当前定位为单机 Compose 服务。持久化用“临时文件 + `os.replace` + fsync”原子写，
+   异常宕机时最坏丢失最后一个尚未落盘的登记（该申请本身也未向代理回传批次号，
+   不会产生“代理在用但服务不避让”的不一致）。
+8. **“关系固定”由调用约定保证**：服务在申请瞬间快照 mountinfo/sysfs 并随批次
+   保存，批次存活期不重新解析；若恢复期间运维确实变更了挂载或设备映射，应先
+   归还旧批次再重新申请，服务不会主动发现这类变化。
+9. **批次历史不做自动清理**：已归还批次长期保留在 `recovery_batches.json` 中
+   供审计；长时间运行后需要外部运维按 `released_at` 归档清理（当前未提供删除 API，
+   避免误删未归还记录）。
+10. 本次未创建 git 提交（任务未要求）；所有交付文件位于 `/workspace` 工作树。

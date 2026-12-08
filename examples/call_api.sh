@@ -7,12 +7,23 @@
 #   SLOT=pci-0000:00:1f.2-ata-1 PID=4242 ./examples/call_api.sh recheck
 #   ./examples/call_api.sh last
 #
-# 环境变量：BASE_URL（默认 http://127.0.0.1:8080）、SLOT、PID（默认 1）
+# 恢复选源（PID 默认 1；ARCHIVES 为 JSON 数组，每份归档含 archive_id/mountpoints）：
+#   PID=4242 ARCHIVES='[
+#     {"archive_id":"arc1","mountpoints":["/restore/arc1/copy-a","/restore/arc1/copy-b"]},
+#     {"archive_id":"arc2","mountpoints":["/restore/arc2/copy-b"]}
+#   ]' ./examples/call_api.sh recovery-apply
+#   BATCH=rb-xxxx ./examples/call_api.sh recovery-release
+#   ./examples/call_api.sh recovery-batches
+#
+# 环境变量：BASE_URL（默认 http://127.0.0.1:8080）、SLOT、PID（默认 1）、
+#           ARCHIVES、BATCH
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-http://127.0.0.1:8080}"
 PID="${PID:-1}"
 SLOT="${SLOT:-}"
+ARCHIVES="${ARCHIVES:-}"
+BATCH="${BATCH:-}"
 CMD="${1:-all}"
 
 pp() { python3 -m json.tool 2>/dev/null || cat; }
@@ -40,6 +51,30 @@ case "$CMD" in
     echo "== GET $BASE_URL/api/v1/last =="
     curl -fsS "$BASE_URL/api/v1/last" | pp
     ;;
+  recovery-apply)
+    if [ -z "$ARCHIVES" ]; then
+      echo "错误：请先设置 ARCHIVES JSON，例如 ARCHIVES='[{\"archive_id\":\"a\",\"mountpoints\":[\"/d\"]}]'" >&2
+      exit 2
+    fi
+    echo "== POST $BASE_URL/api/v1/recovery/apply (pid=$PID) =="
+    curl -fsS -X POST "$BASE_URL/api/v1/recovery/apply" \
+      -H 'Content-Type: application/json' \
+      --data "$(python3 -c "import json,sys; print(json.dumps({'pid': int('$PID'), 'archives': json.loads(sys.argv[1])}, ensure_ascii=False))" "$ARCHIVES")" | pp
+    ;;
+  recovery-release)
+    if [ -z "$BATCH" ]; then
+      echo "错误：请先设置 BATCH=rb-...（apply 成功时回传的批次号）" >&2
+      exit 2
+    fi
+    echo "== POST $BASE_URL/api/v1/recovery/release (batch=$BATCH) =="
+    curl -fsS -X POST "$BASE_URL/api/v1/recovery/release" \
+      -H 'Content-Type: application/json' \
+      --data "{\"batch_id\":\"$BATCH\"}" | pp
+    ;;
+  recovery-batches)
+    echo "== GET $BASE_URL/api/v1/recovery/batches =="
+    curl -fsS "$BASE_URL/api/v1/recovery/batches" | pp
+    ;;
   all)
     echo "== GET slots =="
     curl -fsS "$BASE_URL/api/v1/slots" | pp
@@ -57,7 +92,7 @@ case "$CMD" in
     fi
     ;;
   *)
-    echo "未知子命令: $CMD（可用 slots|verify|recheck|last|all）" >&2
+    echo "未知子命令: $CMD（可用 slots|verify|recheck|last|recovery-apply|recovery-release|recovery-batches|all）" >&2
     exit 2
     ;;
 esac

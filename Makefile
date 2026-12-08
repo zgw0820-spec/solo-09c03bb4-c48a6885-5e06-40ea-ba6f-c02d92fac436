@@ -1,4 +1,4 @@
-.PHONY: install test demo run check clean
+.PHONY: install test demo recovery-demo run check clean
 
 PYTHON ?= python3
 
@@ -13,6 +13,9 @@ test: check
 
 demo:
 	PYTHONPATH=. $(PYTHON) examples/run_demo.py
+
+recovery-demo:
+	PYTHONPATH=. $(PYTHON) examples/run_recovery_demo.py
 
 run:
 	PYTHONPATH=. $(PYTHON) -m uvicorn app.main:app --host 0.0.0.0 --port 8080

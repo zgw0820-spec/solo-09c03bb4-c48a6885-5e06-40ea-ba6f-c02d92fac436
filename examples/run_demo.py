@@ -113,6 +113,11 @@ def start_api(paths) -> subprocess.Popen:
     log_path = ROOT / "server.log"
     log_fh = open(log_path, "w", encoding="utf-8")
     env = os.environ.copy()
+    # 传播当前解释器的 sys.path（含第三方库目录），保证在无全局安装、
+    # 以 -I 隔离模式运行本脚本时，uvicorn 子进程仍能找到依赖。
+    extra_paths = [str(PROJECT_ROOT)] + [
+        p for p in sys.path if p and p not in (str(PROJECT_ROOT), "")
+    ]
     env.update(
         {
             "SYSFS_ROOT": str(paths.sys_root),
@@ -120,7 +125,7 @@ def start_api(paths) -> subprocess.Popen:
             "DEV_DISK_ROOT": str(paths.dev_disk_root),
             "STATE_DIR": str(paths.state_dir),
             "DEFAULT_TARGET_PID": str(PID),
-            "PYTHONPATH": str(PROJECT_ROOT) + os.pathsep + env.get("PYTHONPATH", ""),
+            "PYTHONPATH": os.pathsep.join(extra_paths) + os.pathsep + env.get("PYTHONPATH", ""),
             "PYTHONIOENCODING": "utf-8",
         }
     )

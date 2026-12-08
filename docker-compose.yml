@@ -8,6 +8,9 @@
 # 运行自带“多层映射 + 换盘交错”可调用样例（无需特权块设备，使用合成夹具）：
 #   docker compose --profile demo up --build demo
 #   或：docker compose --profile demo run --rm demo
+#
+# 运行“恢复选源”可调用样例（改选副本/共盘冲突/归还重申请/重启避让/并发）：
+#   docker compose --profile demo run --rm recovery-demo
 services:
   disk-guard:
     build:
@@ -31,7 +34,8 @@ services:
       - /dev/disk:/host/dev/disk:ro
       # 宿主 proc：读取 <指定PID>/mountinfo 与 <PID>/ns/mnt 身份
       - /proc:/host/proc:ro
-      # 上次核对结果持久化
+      # 核对结果与恢复批次（recovery_batches.json）持久化：
+      # 容器重启后未归还的恢复批次仍会被加载并继续避让
       - dg-state:/var/lib/disk-guard
     # 读取宿主进程 mountinfo 通常需要 root；如坚持非 root，可删除下面这行，
     # 并确保目标进程的 mountinfo 对容器用户可读（多数发行版为 0444）。
@@ -50,6 +54,22 @@ services:
     environment:
       DEMO_ROOT: /tmp/disk-guard-demo
       DEMO_PORT: "8099"
+      PYTHONIOENCODING: "utf-8"
+    restart: "no"
+
+  # 恢复选源可调用样例：合成 6 盘拓扑，演示整批选源、改选、冲突退回、
+  # 归还幂等、重启持久化避让与并发互斥，跑完即退出（0=断言全过）。
+  recovery-demo:
+    profiles: ["demo"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: disk-guard:latest
+    container_name: disk-guard-recovery-demo
+    command: ["python", "examples/run_recovery_demo.py"]
+    environment:
+      DEMO_ROOT: /tmp/disk-guard-recovery-demo
+      DEMO_PORT: "8101"
       PYTHONIOENCODING: "utf-8"
     restart: "no"
 

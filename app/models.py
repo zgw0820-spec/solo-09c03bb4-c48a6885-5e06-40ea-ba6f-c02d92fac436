@@ -203,3 +203,129 @@ class HealthResponse(BaseModel):
     roots: dict[str, str]
     state_dir: str
     state_writable: bool
+
+
+# ------------------------------------------------------------- 恢复选源模型
+class RecoveryArchiveRequest(BaseModel):
+    archive_id: str = Field(..., min_length=1, max_length=128, description="归档标识，批内唯一")
+    mountpoints: list[str] = Field(
+        ...,
+        min_length=1,
+        max_length=3,
+        description="该归档最多 3 处可读副本的挂载点（1..3 个）",
+    )
+
+    @field_validator("mountpoints")
+    @classmethod
+    def _validate_mountpoints(cls, values: list[str]) -> list[str]:
+        seen: set[str] = set()
+        for value in values:
+            if not isinstance(value, str) or not value:
+                raise ValueError("挂载点不能为空")
+            if len(value) > 4096 or "\x00" in value:
+                raise ValueError(f"非法挂载点 {value!r}：长度超限或含 NUL")
+            if not value.startswith("/"):
+                raise ValueError(f"非法挂载点 {value!r}：必须是绝对路径（以 / 开头）")
+            if value in seen:
+                raise ValueError(f"同一归档的挂载点重复：{value!r}")
+            seen.add(value)
+        return values
+
+
+class RecoveryApplyRequest(BaseModel):
+    pid: int = Field(default=1, ge=1, le=4_194_304, description="读取其 mountinfo 的目标进程 PID")
+    archives: list[RecoveryArchiveRequest] = Field(
+        ...,
+        min_length=1,
+        max_length=4,
+        description="本批一起恢复的归档，1..4 份",
+    )
+
+    @field_validator("archives")
+    @classmethod
+    def _validate_archives(cls, values: list[RecoveryArchiveRequest]) -> list[RecoveryArchiveRequest]:
+        ids = [item.archive_id for item in values]
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"归档标识在批内必须唯一：{ids}")
+        return values
+
+
+class RecoveryReleaseRequest(BaseModel):
+    batch_id: str = Field(..., min_length=4, max_length=64, description="登记成功时回传的批次号")
+
+
+class ReplicaDetail(BaseModel):
+    replica_index: int
+    mountpoint: str
+    selectable: bool
+    complete: bool
+    reason: str | None = None
+    reason_zh: str | None = None
+    matched_block: str | None = None
+    matched_major_minor: list[str] = []
+    whole_disk: str | None = None
+    whole_disks: list[str] = []
+    whole_disk_major_minor: str | None = None
+    whole_disk_diskseq: int | None = None
+    chain: list[str] = []
+
+
+class RecoveryArchiveDetail(BaseModel):
+    archive_id: str
+    selectable_replica_count: int
+    replicas: list[ReplicaDetail]
+
+
+class OccupiedDisk(BaseModel):
+    disk: str
+    batch_id: str
+
+
+class RecoverySelection(BaseModel):
+    archive_id: str
+    replica_index: int
+    mountpoint: str
+    matched_block: str | None = None
+    disks: list[str]
+    chain: list[str] = []
+
+
+class RecoveryApplyResponse(BaseModel):
+    service: str = "disk-guard"
+    version: str = __version__
+    decided_at: str
+    target_pid: int
+    feasible: bool
+    batch_id: str | None = None
+    status: Literal["active", "rejected"] = "rejected"
+    registered_at: str | None = None
+    selections: list[RecoverySelection] = []
+    disks: list[str] = []
+    archives: list[RecoveryArchiveDetail]
+    conflicts: list[dict[str, Any]] = []
+    occupied_disks: list[OccupiedDisk] = []
+    message_zh: str
+
+
+class RecoveryReleaseResponse(BaseModel):
+    service: str = "disk-guard"
+    version: str = __version__
+    batch_id: str
+    status: Literal["active", "released"]
+    registered_at: str | None = None
+    released_at: str | None = None
+    release_count: int
+    idempotent: bool
+    disks: list[str] = []
+    selections: list[RecoverySelection] = []
+    message_zh: str
+
+
+class RecoveryBatchSummary(BaseModel):
+    batch_id: str
+    status: str
+    registered_at: str | None = None
+    released_at: str | None = None
+    release_count: int = 0
+    disks: list[str] = []
+    archive_ids: list[str] = []
